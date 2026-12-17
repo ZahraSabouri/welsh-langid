@@ -1,10 +1,9 @@
 """Is a text Welsh, English, both, or neither?
 
-Evidence, cheapest first: the alphabet, Welsh and English word lists, two
-detectors (Lingua for Welsh and English, fastText for 176 languages), and Welsh
-and English word-pair language models.
-A language is claimed from words that belong to one language. When every word is
-common in both (i, am, a), word order decides: "I am a student" is English.
+Start with the alphabet and the words we recognise in each language.
+Use the three-way fastText classifier when we need a second opinion.
+When the words are common in both languages, their order can help.
+For example, "i" and "am" are shared, but "I am" reads as English.
 Data files and their licences: SOURCES.md at the repository root.
 """
 import collections
@@ -16,26 +15,25 @@ import re
 import unicodedata
 
 import fasttext
-from lingua import Language, LanguageDetectorBuilder
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
 
 # Thresholds, chosen on the benchmark in Dec 2026 and checked by tests/test_detect.py
-SHORT_TEXT_WORDS = 3          # shorter texts are judged by the word lists alone
-WELSH_WORDS_WIN_UNDER = 4     # below this many words, Welsh-only words outweigh the models
+SHORT_TEXT_WORDS = 3          # shorter texts cannot be blocked by the classifier
+WELSH_WORDS_WIN_UNDER = 4     # below this many words, Welsh-only words outweigh the classifier
 LONG_WORD_LETTERS = 4         # words this long carry the evidence...
 MIN_LONG_WORDS = 3            # ...when the text has at least this many of them
 FREQUENCY_RATIO = 20          # a word belongs to one language if this many times more frequent there
 MIXED_SHARE = 0.25            # Welsh-only and English-only words both above this share: mixed
-KNOWN_SHARE = 0.5             # share of one-language words that protects a text from refusal
+KNOWN_SHARE = 0.5             # Welsh share protecting a text from classifier refusal
 UNKNOWN_CAUTION = 0.3         # from this share of unknown words, Welsh needs a model to agree
-UNKNOWN_HIGH = 0.6            # from this share of unknown words, always unsure
+UNKNOWN_HIGH = 0.6            # warn at this unknown share unless already refused
 MASHING_SHARE = 0.8           # share of keyboard-mashing words to refuse
 MASHING_SCORE = -2.2          # average log10 probability of each letter after the previous one; mashing scores lower
 MODEL_BACKING = 0.5           # model probability that backs Welsh or English
-MODEL_OTHER = 0.5             # model probability for another language
-MODEL_SUPPORT = 0.3           # model probability for Welsh or English that prevents a refusal
-MODEL_LOW = 0.1               # below this, a model sees no Welsh or English at all
+MODEL_OTHER = 0.95            # require strong evidence before blocking a different language
+SHORT_OTHER = 0.9             # on short English candidates, warn instead of blocking
+CONTEXT_BACKING = 0.95        # strong evidence needed when ignoring a possible initial name
 UNSEEN_WELSH_PER_MILLION = 0.05  # Welsh forms missing from the 11M-word corpus are rarer than this
 WORD_ORDER_ODDS = 2.0         # log10 odds (100 to 1) for word order to decide Welsh or English
 WORD_ORDER_FLUENCY = -1.3     # below this log10 probability per letter, the text reads like neither
@@ -49,12 +47,6 @@ MUTATIONS = [('ngh', 'c'), ('mh', 'p'), ('nh', 't'), ('ng', 'g'), ('ph', 'p'), (
              ('ch', 'c'), ('dd', 'd'), ('g', 'c'), ('b', 'p'), ('d', 't'), ('f', 'b'), ('f', 'm'),
              ('l', 'll'), ('r', 'rh'), ('m', 'b'), ('n', 'd'), ('h', '')]
 VOWELS = 'aeiouwyâêîôûŵŷáéíóúàèìòùäëïöü'
-
-# Welsh, English and common languages in the Latin alphabet. All 75 would need over 1 GB.
-LINGUA_LANGUAGES = [
-    Language.WELSH, Language.ENGLISH, Language.IRISH, Language.FRENCH, Language.SPANISH,
-    Language.GERMAN, Language.ITALIAN, Language.PORTUGUESE, Language.DUTCH, Language.POLISH,
-]
 
 
 def _norm(word):
@@ -148,8 +140,7 @@ class _LanguageModel:
         return out
 
 
-_lingua = LanguageDetectorBuilder.from_languages(*LINGUA_LANGUAGES).with_preloaded_language_models().build()
-_fasttext = fasttext.load_model(os.path.join(DATA_DIR, 'lid.176.ftz'))
+_classifier = fasttext.load_model(os.path.join(DATA_DIR, 'cy_en_other.ftz'))
 _welsh_model = _LanguageModel('lm-welsh.json.gz')
 _english_model = _LanguageModel('lm-english.json.gz')
 
@@ -215,8 +206,8 @@ def _mashing(word):
 def _word_shares(text):
     raw = WORD_RE.findall(text)
     # Capitalised words after the first are usually names, which are in neither list
-    kept = [w for i, w in enumerate(raw) if i == 0 or not w[:1].isupper()] if len(raw) > 1 else raw
-    words = [w for w in (_norm(w) for w in kept or raw) if w]
+    kept = [w for i, w in enumerate(raw) if i == 0 or not w[0].isupper()]
+    words = [word for word in map(_norm, kept) if word]
     # Short words (o, to, man) exist in many languages, so judge by longer ones when there are enough
     long_words = [w for w in words if sum(ch.isalpha() for ch in w) >= LONG_WORD_LETTERS]
     judged = long_words if len(long_words) >= MIN_LONG_WORDS else words
@@ -228,7 +219,10 @@ def _word_shares(text):
             counts['mashing'] += 1
     n = len(judged) or 1
     shares = {k: v / n for k, v in counts.items()}
-    shares.update(words=len(words), n_cy=counts['cy'], n_en=counts['en'])
+    shares.update(words=len(words), n_cy=counts['cy'], n_en=counts['en'],
+                  repeated=len(raw) >= 3 and len({w.lower() for w in raw}) == 1,
+                  name_only=len(raw) > 1 and len(words) == 1,
+                  initial_capital=bool(raw and raw[0][0].isupper()))
     return shares
 
 
@@ -237,18 +231,21 @@ def _other_alphabet(text):
     return bool(letters) and sum(not unicodedata.name(ch, '').startswith('LATIN') for ch in letters) > len(letters) / 2
 
 
-def _model_scores(text):
-    """Welsh and English probability (the higher of the two models), and fastText's top other language."""
-    labels, probs = _fasttext.predict(' '.join(text.split()), k=-1)
-    scores = {label.replace('__label__', ''): float(p) for label, p in zip(labels, probs)}
-    cy, en = scores.get('cy', 0.0), scores.get('en', 0.0)
-    for c in _lingua.compute_language_confidence_values(text):
-        if c.language == Language.WELSH:
-            cy = max(cy, c.value)
-        elif c.language == Language.ENGLISH:
-            en = max(en, c.value)
-    other = max((p for lang, p in scores.items() if lang not in ('cy', 'en')), default=0.0)
-    return cy, en, other
+def _classifier_input(text, *, skip_first=False):
+    """Keep the first word unless we're checking the rest of a sentence for context."""
+    raw = LM_WORD_RE.findall(text)
+    kept = ([] if skip_first else raw[:1]) + [w for w in raw[1:] if not w[0].isupper()]
+    return ' '.join(w.lower().replace('’', "'") for w in kept)
+
+
+def _model_scores(text, *, skip_first=False):
+    """Return scores in Welsh, English, other order. fastText sorts by probability."""
+    clean = _classifier_input(text, skip_first=skip_first)
+    if not clean:
+        return 0.0, 0.0, 0.0
+    labels, probs = _classifier.predict(clean, k=3)
+    scores = {label.removeprefix('__label__'): float(p) for label, p in zip(labels, probs)}
+    return scores.get('cy', 0.0), scores.get('en', 0.0), scores.get('other', 0.0)
 
 
 def word_order_language(text):
@@ -259,7 +256,7 @@ def word_order_language(text):
         return None  # one word has no word order
     cy, en = _welsh_model.scores(words), _english_model.scores(words)
     # Names (capitalised after the first word) are unknown to both, so fluency leaves them out
-    kept = [i for i, w in enumerate(raw) if i == 0 or not w[:1].isupper()] or range(len(raw))
+    kept = [i for i, w in enumerate(raw) if i == 0 or not w[0].isupper()]
     letters = sum(len(words[i]) + 1 for i in kept)
     if max(sum(cy[i] for i in kept), sum(en[i] for i in kept)) / letters < WORD_ORDER_FLUENCY:
         return None
@@ -279,18 +276,19 @@ def detect_language(text):
         return 'unsure'
     if s['mashing'] >= MASHING_SHARE:
         return 'other'
+    if s['repeated']:
+        return 'unsure'  # repetition alone does not provide independent evidence
     short = s['words'] < SHORT_TEXT_WORDS
-    # The models often misread a few Welsh words as Italian or Spanish, so Welsh-only words win
+    # A few Welsh words with no English votes can be enough, e.g. "Bore da"
     welsh_words_win = (s['words'] < WELSH_WORDS_WIN_UNDER and s['n_cy'] >= 1 and s['n_en'] == 0
                        and s['unknown'] < UNKNOWN_HIGH)
     scores = None
     if not short and not welsh_words_win:
         scores = cy, en, other = _model_scores(text)
-        few_known = s['cy'] < KNOWN_SHARE and s['en'] < KNOWN_SHARE
-        if other >= MODEL_OTHER and few_known and cy < MODEL_SUPPORT and en < MODEL_SUPPORT:
+        if other >= MODEL_OTHER and s['cy'] < KNOWN_SHARE:
+            if s['words'] == SHORT_TEXT_WORDS and s['unknown']:
+                return 'unsure'  # little context and a possible name or unseen word
             return 'other'
-        if other >= MODEL_OTHER and cy < MODEL_LOW and en < MODEL_LOW and s['cy'] < KNOWN_SHARE:
-            return 'other'  # e.g. Scottish Gaelic, whose short words look Welsh
     if s['unknown'] >= UNKNOWN_HIGH:
         return 'unsure'
     if s['n_cy'] == 0 and s['n_en'] == 0:
@@ -299,15 +297,21 @@ def detect_language(text):
     if MIXED_SHARE < welsh_share < 1 - MIXED_SHARE:
         return 'mixed'
     language = 'cy' if welsh_share >= 1 - MIXED_SHARE else 'en'
-    if language == 'cy' and short:
+    if language == 'cy' and (short or s['unknown'] < UNKNOWN_CAUTION):
         return 'cy'
     cy, en, other = scores or _model_scores(text)
     if short:
-        # e.g. "Merci beaucoup": words used in English text, but the model sees French
-        return 'unsure' if other >= MODEL_OTHER and en < MODEL_OTHER else 'en'
-    # Without the detectors' backing, word order must agree
+        if s['name_only'] and cy >= CONTEXT_BACKING:
+            return 'unsure'  # the remaining name alone is conflicting evidence
+        # e.g. "Merci beaucoup": words used in English text, but the classifier favours other
+        return 'unsure' if other >= SHORT_OTHER else 'en'
+    # A Welsh name at the start can make an English sentence look Welsh
     if language == 'en' and en < MODEL_BACKING:
+        if s['initial_capital'] and s['en'] >= KNOWN_SHARE and other < MODEL_BACKING:
+            _, context_en, _ = _model_scores(text, skip_first=True)
+            if context_en >= CONTEXT_BACKING:
+                return 'en'
         return 'en' if word_order_language(text) == 'en' else 'unsure'
-    if language == 'cy' and cy < MODEL_BACKING and s['unknown'] >= UNKNOWN_CAUTION:
+    if language == 'cy' and cy < MODEL_BACKING:
         return 'cy' if word_order_language(text) == 'cy' else 'unsure'
     return language

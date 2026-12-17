@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from welsh_langid import detect as detector
 from welsh_langid import detect_language, word_language
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
@@ -84,7 +85,7 @@ def test_single_welsh_word(word):
     ('man', 'unsure'),           # one word in both languages: no word order to go on
     ('i am happy', 'en'),        # "happy" is English only
     ('Dim problem', 'cy'),
-    ('Mae gen i', 'cy'),         # the models misread it as Italian; the Welsh words win
+    ('Mae gen i', 'cy'),         # the Welsh words win without consulting the classifier
     ('cwtch', 'unsure'),         # in neither list: analysed with a caution, never refused
 ])
 def test_short_text(text, language):
@@ -129,3 +130,52 @@ def test_word_language(word, language):
 @pytest.mark.parametrize('text', ['', '   '])
 def test_no_text(text):
     assert detect_language(text) is None
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('Wales is also', 'en'),
+    ('Was it', 'en'),
+    ('Je suis français', 'other'),
+    ('blah blah blah', 'unsure'),
+    ('STOP stop Stop!', 'unsure'),
+    ('Gareth: Helô Mair,', 'unsure'),
+    ('Ab urbe condita', 'unsure'),
+    ('school ysgol', 'mixed'),
+])
+def test_classifier_context(text, expected):
+    assert detect_language(text) == expected
+
+
+def test_training_tokenisation():
+    assert detector._classifier_input("Mae’n\nbyw yng Nghaerdydd.") == "mae'n byw yng"
+    assert detector._classifier_input("Wales is also", skip_first=True) == "is also"
+    assert detector._model_scores("...") == (0.0, 0.0, 0.0)
+
+
+def test_classifier_scores_are_in_fixed_label_order():
+    for language, text in enumerate(("Mae hi'n braf heddiw", 'I love you', 'Je suis français')):
+        scores = detector._model_scores(text)
+        assert scores[language] > 0.9
+        assert sum(scores) == pytest.approx(1, abs=0.001)
+
+
+def test_welsh_word_and_shared_words_can_skip_classifier(monkeypatch):
+    def unexpected_call(*args, **kwargs):
+        pytest.fail('No classifier needed here')
+    monkeypatch.setattr(detector, '_model_scores', unexpected_call)
+    assert detect_language('fy nheulu') == 'cy'
+    assert detect_language('i am') == 'en'
+    assert detect_language('man') == 'unsure'
+
+
+def test_initial_name_retry_needs_strong_context(monkeypatch):
+    calls = []
+
+    def model(text, *, skip_first=False):
+        calls.append(skip_first)
+        return (0.2, 0.8, 0.0) if skip_first else (0.99, 0.01, 0.0)
+
+    monkeypatch.setattr(detector, '_model_scores', model)
+    monkeypatch.setattr(detector, 'word_order_language', lambda text: None)
+    assert detect_language('Wales is also') == 'unsure'
+    assert calls == [False, True]
